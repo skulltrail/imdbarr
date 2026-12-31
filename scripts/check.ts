@@ -1,13 +1,12 @@
-import { fetchIMDBList, filterTVShows } from '../src/imdb.js';
+import 'dotenv/config';
+import { getList, filterTVShows } from '../src/imdb.js';
 
 async function main() {
-  const id = process.argv[2] || 'ur12345678';
-
-  console.log(`[Debug] Fetching all pages for ${id}...`);
+  const id = process.argv[2];
+  if (!id) throw new Error('Usage: bun scripts/check.ts <list or watchlist ID or URL>');
 
   try {
-    // fetchIMDBList handles all pagination automatically
-    const items = await fetchIMDBList(id, { fetchAll: true });
+    const { value: items, state, age } = await getList(id);
     const tv = filterTVShows(items);
 
     const typeCounts = items.reduce<Record<string, number>>((acc, it) => {
@@ -18,7 +17,9 @@ async function main() {
     console.log(
       JSON.stringify(
         {
-          id,
+          source: process.env.IMDB_SOURCE || 'graphql',
+          cache: state,
+          ageSeconds: age,
           totalItems: items.length,
           tvShowCount: tv.length,
           typeCounts,

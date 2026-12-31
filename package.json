@@ -1,7 +1,7 @@
 {
   "name": "imdbarr",
   "version": "0.7.1",
-  "description": "IMDB API for Sonarr - converts IMDB watchlists to Sonarr-compatible custom list format",
+  "description": "Public IMDb lists and watchlists for Sonarr and Radarr",
   "packageManager": "bun@1.x",
   "main": "dist/index.js",
   "scripts": {
@@ -22,7 +22,6 @@
   "dependencies": {
     "cheerio": "^1.0.0",
     "express": "^4.18.2",
-    "node-cache": "^5.1.2",
     "dotenv": "^16.4.5"
   },
   "devDependencies": {

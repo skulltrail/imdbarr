@@ -1,190 +1,111 @@
-import NodeCache from 'node-cache';
-import type { IMDBItem, SonarrSeries, TMDBExternalIds, TMDBFindResponse } from './types.js';
+import { cached, ServiceError } from './cache.js';
+import { request } from './http.js';
+import type { IMDBItem, SonarrSeries, TMDBFindResponse, TMDBExternalIds } from './types.js';
 
-/**
- * TMDB API client to resolve IMDB IDs to TVDB IDs
- * TMDB is used because it has a free API that can look up by IMDB ID
- * and provides TVDB IDs which Sonarr requires
- */
+export { clearCache, getCacheStats } from './cache.js';
 
-const TMDB_API_BASE = 'https://api.themoviedb.org/3';
-
-// Cache resolved IDs for 24 hours to reduce API calls
-const cache = new NodeCache({ stdTTL: 86400, checkperiod: 3600 });
-
-/**
- * Get the TMDB API key from environment
- */
-function getTMDBApiKey(): string {
-  const key = process.env.TMDB_API_KEY;
-  if (!key) {
-    throw new Error(
-      'TMDB_API_KEY environment variable is not set. Get a free API key at https://www.themoviedb.org/settings/api'
-    );
-  }
-  return key;
+interface Mapping {
+  tvdbId: number | null;
+  tmdbId: number;
+  title: string;
 }
 
-/**
- * Find a TV show on TMDB by its IMDB ID
- */
-async function findByIMDBId(imdbId: string): Promise<{ tmdbId: number; name: string } | null> {
-  const apiKey = getTMDBApiKey();
-  const url = `${TMDB_API_BASE}/find/${imdbId}?api_key=${apiKey}&external_source=imdb_id`;
-
-  try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      console.error(`[TMDB] Find request failed for ${imdbId}: ${response.status}`);
-      return null;
-    }
-
-    const data = (await response.json()) as TMDBFindResponse;
-
-    // Check TV results first
-    if (data.tv_results && data.tv_results.length > 0) {
-      const show = data.tv_results[0];
-      return { tmdbId: show.id, name: show.name };
-    }
-
-    return null;
-  } catch (error) {
-    console.error(`[TMDB] Error finding ${imdbId}:`, error);
-    return null;
-  }
-}
-
-/**
- * Get external IDs (including TVDB) for a TMDB TV show
- */
-async function getExternalIds(tmdbId: number): Promise<TMDBExternalIds | null> {
-  const apiKey = getTMDBApiKey();
-  const url = `${TMDB_API_BASE}/tv/${tmdbId}/external_ids?api_key=${apiKey}`;
-
-  try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      console.error(`[TMDB] External IDs request failed for TMDB ID ${tmdbId}: ${response.status}`);
-      return null;
-    }
-
-    return (await response.json()) as TMDBExternalIds;
-  } catch (error) {
-    console.error(`[TMDB] Error getting external IDs for ${tmdbId}:`, error);
-    return null;
-  }
-}
-
-/**
- * Resolve an IMDB ID to TVDB ID via TMDB
- */
-export async function resolveIMDBToTVDB(
-  imdbId: string
-): Promise<{ tvdbId: number; tmdbId?: number; title: string } | null> {
-  // Check cache first
-  const cached = cache.get<{ tvdbId: number; tmdbId?: number; title: string }>(imdbId);
-  if (cached) {
-    console.log(`[Cache] Hit for ${imdbId}: TVDB ${cached.tvdbId}`);
-    return cached;
-  }
-
-  console.log(`[TMDB] Resolving ${imdbId} to TVDB ID...`);
-
-  // Find the show on TMDB
-  const findResult = await findByIMDBId(imdbId);
-  if (!findResult) {
-    console.log(`[TMDB] No TV show found for ${imdbId}`);
-    return null;
-  }
-
-  // Get the TVDB ID
-  const externalIds = await getExternalIds(findResult.tmdbId);
-  if (!externalIds?.tvdb_id) {
-    console.log(`[TMDB] No TVDB ID found for ${imdbId} (TMDB: ${findResult.tmdbId})`);
-    return null;
-  }
-
-  const result = {
-    tvdbId: externalIds.tvdb_id,
-    tmdbId: findResult.tmdbId,
-    title: findResult.name,
-  };
-
-  // Cache the result
-  cache.set(imdbId, result);
-  console.log(`[TMDB] Resolved ${imdbId} -> TVDB ${result.tvdbId}`);
-
-  return result;
-}
-
-/**
- * Convert IMDB items to Sonarr-compatible format
- * This resolves IMDB IDs to TVDB IDs which Sonarr requires
- */
-export async function convertToSonarrFormat(items: IMDBItem[]): Promise<SonarrSeries[]> {
-  const results: SonarrSeries[] = [];
-
-  // Process items with some concurrency but not too aggressive
-  const batchSize = 5;
-
-  for (let i = 0; i < items.length; i += batchSize) {
-    const batch = items.slice(i, i + batchSize);
-    const batchResults = await Promise.all(
-      batch.map(async (item) => {
-        try {
-          const resolved = await resolveIMDBToTVDB(item.imdbId);
-          if (resolved) {
-            const series: SonarrSeries = {
-              TvdbId: resolved.tvdbId,
-              Title: resolved.title || item.title,
-              ImdbId: item.imdbId,
-            };
-            if (resolved.tmdbId) {
-              series.TmdbId = resolved.tmdbId;
-            }
-            return series;
-          }
-        } catch (error) {
-          console.error(`[Convert] Error processing ${item.imdbId}:`, error);
-        }
-        return null;
-      })
-    );
-
-    results.push(...batchResults.filter((r): r is SonarrSeries => r !== null));
-
-    // Small delay between batches to be nice to the API
-    if (i + batchSize < items.length) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-  }
-
-  return results;
-}
-
-/**
- * Check if TMDB API key is configured
- */
-export function isTMDBConfigured(): boolean {
+export function isTMDBConfigured() {
   return !!process.env.TMDB_API_KEY;
 }
 
-/**
- * Clear the resolution cache
- */
-export function clearCache(): void {
-  cache.flushAll();
-  console.log('[Cache] Cleared');
+function validId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
 }
 
-/**
- * Get cache statistics
- */
-export function getCacheStats(): { keys: number; hits: number; misses: number } {
-  const stats = cache.getStats();
-  return {
-    keys: cache.keys().length,
-    hits: stats.hits,
-    misses: stats.misses,
-  };
+async function lookup(imdbId: string): Promise<Mapping | null> {
+  const key = encodeURIComponent(process.env.TMDB_API_KEY!);
+  const api = 'https://api.themoviedb.org/3';
+  const find: TMDBFindResponse = JSON.parse(
+    await request('tmdb', `${api}/find/${imdbId}?api_key=${key}&external_source=imdb_id`)
+  );
+  if (!Array.isArray(find.tv_results)) throw Error('Invalid TMDB search');
+  if (!find.tv_results.length) return null;
+  const show = find.tv_results[0];
+  if (!validId(show.id)) throw Error('Invalid TMDB ID');
+  const external: TMDBExternalIds = JSON.parse(
+    await request('tmdb', `${api}/tv/${show.id}/external_ids?api_key=${key}`)
+  );
+  if (external.tvdb_id !== null && !validId(external.tvdb_id)) throw Error('Invalid TVDB ID');
+  return { tvdbId: external.tvdb_id, tmdbId: show.id, title: show.name || '' };
+}
+
+function mapping(id: string) {
+  if (!isTMDBConfigured()) throw new ServiceError(503, 'TMDB API key not configured');
+  if (!/^tt\d+$/.test(id)) throw new ServiceError(400, 'Invalid IMDb title ID');
+  return cached(
+    `tv-${id}`,
+    {
+      fresh: 86400,
+      maxAge: 7 * 86400,
+      allowStale: (value) => validId(value?.tvdbId),
+      valid: (value: unknown): value is Mapping | null =>
+        value === null ||
+        (typeof value === 'object' &&
+          'tvdbId' in value &&
+          (value.tvdbId === null || validId(value.tvdbId)) &&
+          'tmdbId' in value &&
+          validId(value.tmdbId) &&
+          'title' in value &&
+          typeof value.title === 'string'),
+    },
+    () => lookup(id)
+  );
+}
+
+export async function resolveIMDBToTVDB(id: string) {
+  const { value } = await mapping(id);
+  return value?.tvdbId ? value : null;
+}
+
+// Keep the batch in source order even when lookups finish out of order.
+async function batches<T, U>(items: T[], run: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = [];
+  for (let start = 0; start < items.length; start += 5) {
+    const results = await Promise.allSettled(items.slice(start, start + 5).map(run));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      out.push(result.value);
+    }
+  }
+  return out;
+}
+
+export async function sonarrView(items: IMDBItem[], offset: number, limit?: number) {
+  let stale = false;
+  const resolved = new Map<string, Mapping | null>();
+  async function resolve(item: IMDBItem) {
+    const result = await mapping(item.imdbId);
+    if (result.state === 'stale') stale = true;
+    resolved.set(item.imdbId, result.value);
+    return result.value;
+  }
+  await batches(
+    items.filter((item) => item.type === 'unknown'),
+    resolve
+  );
+  const shows = items.filter(
+    (item) => item.type === 'tvSeries' || item.type === 'tvMiniSeries' || resolved.get(item.imdbId)
+  );
+  const selected = shows.slice(offset, limit === undefined ? undefined : offset + limit);
+  const rows = await batches(selected, async (item): Promise<SonarrSeries | null> => {
+    const match = resolved.get(item.imdbId) ?? (await resolve(item));
+    if (!match?.tvdbId) return null;
+    return {
+      TvdbId: match.tvdbId,
+      TmdbId: match.tmdbId,
+      Title: match.title || item.title,
+      ImdbId: item.imdbId,
+    };
+  });
+  return { series: rows.filter((row): row is SonarrSeries => row !== null), stale };
+}
+
+export async function convertToSonarrFormat(items: IMDBItem[]) {
+  return (await sonarrView(items, 0)).series;
 }

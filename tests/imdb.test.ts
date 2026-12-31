@@ -1,279 +1,180 @@
-import { describe, expect, test, mock, beforeAll, afterAll } from 'bun:test';
-import { parseListId, parseIMDBType, parseIMDBListPage, filterTVShows, filterPotentialTVShows, extractListMetadata, fetchIMDBList } from '../src/imdb';
-import type { IMDBItem } from '../src/types';
+import { expect, test } from 'bun:test';
+import * as imdb from '../src/imdb';
+const {
+  parseListId,
+  fetchIMDBList,
+  parseIMDBListPage,
+  parseIMDBType,
+  filterTVShows,
+  filterPotentialTVShows,
+  selectItems,
+} = imdb;
+import { edge, page, isolate, spyFetch } from './fixtures';
 
-describe('IMDB Utils', () => {
-    describe('parseListId', () => {
-        test('parses user watchlist ID', () => {
-            expect(parseListId('ur12345678')).toEqual({ type: 'user', id: 'ur12345678' });
-        });
+isolate();
+test('profile URLs normalize to a watchlist handle, never a caller-supplied host', () => {
+  expect(parseListId('https://www.imdb.com/user/p.testprofile/watchlist/?ref_=test')).toEqual({
+    type: 'profile',
+    id: 'p.testprofile',
+  });
+  expect(parseListId('p.test/other')).toBeNull();
+});
+test('explicit null watchlist is unavailable rather than empty', async () => {
+  spyFetch().mockResolvedValueOnce(Response.json({ data: { predefinedList: null } }));
+  await expect(fetchIMDBList('ur123')).rejects.toMatchObject({ status: 404 });
+});
 
-        test('parses list ID', () => {
-            expect(parseListId('ls12345678')).toEqual({ type: 'list', id: 'ls12345678' });
-        });
+test('unpositioned overlapping HTML pages cannot establish continuity', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  spyFetch().mockImplementation(async (url) => {
+    const ids = String(url).includes('page=2') ? [2, 3] : [1, 2];
+    return new Response(
+      `<div data-testid="list-page-mc-total-items">4 titles</div>${ids.map((id) => `<li data-testid="list-page-mc-list-item"><a href="/title/tt${id}/">Show ${id}</a></li>`).join('')}`
+    );
+  });
+  await expect(fetchIMDBList('ls123')).rejects.toMatchObject({ status: 503 });
+});
+test('canonical IDs for lists, watchlists and their IMDb URLs only', () => {
+  expect(parseListId('ls123')).toEqual({ type: 'list', id: 'ls123' });
+  expect(parseListId('https://www.imdb.com/user/ur123/watchlist/?ref_=abc')).toEqual({
+    type: 'user',
+    id: 'ur123',
+  });
+  expect(parseListId('https://m.imdb.com/list/ls123/')).toEqual({ type: 'list', id: 'ls123' });
+  for (const invalid of [
+    '123',
+    'https://imdb.com.example/list/ls123',
+    'https://imdb.com/title/tt11',
+    'ls-1',
+  ])
+    expect(parseListId(invalid)).toBeNull();
+});
 
-        test('parses full URL', () => {
-            const url = 'https://www.imdb.com/user/ur12345678/watchlist';
-            expect(parseListId(url)).toEqual({ type: 'url', id: url });
-        });
+test('uses list edges and cursor pagination; counts raw entries before deduplication', async () => {
+  const seen: unknown[] = [];
+  spyFetch().mockImplementation(async (_, init) => {
+    const { variables, query } = JSON.parse(String(init?.body));
+    seen.push(variables.after);
+    expect(query).toContain('LIST_ORDER');
+    return Response.json(
+      variables.after ? page([edge(1, 2), edge(2, 3)], 3) : page([edge(1)], 3, 'next')
+    );
+  });
+  const items = await fetchIMDBList('ls123');
+  expect(items.map((i) => i.imdbId)).toEqual(['tt1', 'tt2']);
+  expect(items[0]).toMatchObject({
+    position: 1,
+    added: '2024-01-01',
+    year: 2021,
+    title: 'Title 1',
+    type: 'tvSeries',
+  });
+  expect(seen).toEqual([null, 'next']);
+  expect(await fetchIMDBList('https://www.imdb.com/list/ls123/', { maxItems: 1 })).toEqual(
+    items.slice(0, 1)
+  );
+  expect(seen).toHaveLength(2);
+});
 
-        test('returns null for invalid input', () => {
-            expect(parseListId('invalid')).toBeNull();
-            expect(parseListId('12345678')).toBeNull();
-        });
-    });
+test('predefined watchlist accepts explicit zero; absent content is not zero', async () => {
+  spyFetch().mockImplementation(async (_, init) => {
+    const { query, variables } = JSON.parse(String(init?.body));
+    expect(query).toContain('WATCH_LIST');
+    return Response.json(variables.userId === 'ur123' ? page([], 0, null, true) : { data: {} });
+  });
+  expect(await fetchIMDBList('ur123')).toEqual([]);
+  await expect(fetchIMDBList('ur456')).rejects.toMatchObject({ status: 503 });
+});
 
-    describe('parseIMDBType', () => {
-        test('identifies TV series', () => {
-            expect(parseIMDBType('TV Series')).toBe('tvSeries');
-            expect(parseIMDBType('12 eps')).toBe('tvSeries');
-            expect(parseIMDBType('2 seasons')).toBe('tvSeries');
-            expect(parseIMDBType('TV Special')).toBe('tvSpecial');
-        });
+for (const [name, bad] of Object.entries({
+  'premature end': page([edge(2)], 3),
+  'changed total': page([edge(2)], 2),
+  'repeated cursor': page([edge(2)], 3, 'next'),
+  'repeated page': page([edge(1)], 3, 'more'),
+  'empty middle': page([], 3, 'more'),
+  'malformed ID': page([edge(2), { title: { id: 'xx' } }], 3),
+  'partial error': { ...page([edge(2), edge(3)], 3), errors: [{ message: 'internal error' }] },
+  'wrong list': { data: { list: { ...page([edge(2), edge(3)], 3).data.list, id: 'ls12' } } },
+}))
+  test(`rejects ${name} instead of serving page one`, async () => {
+    spyFetch()
+      .mockResolvedValueOnce(Response.json(page([edge(1)], 3, 'next')))
+      .mockImplementation(async () => Response.json(bad));
+    await expect(fetchIMDBList('ls123')).rejects.toMatchObject({ status: 503 });
+  });
 
-        test('identifies Movies', () => {
-            expect(parseIMDBType('Movie')).toBe('unknown'); // "Movie" string isn't explicitly checked, falls to unknown unless duration matches
-            expect(parseIMDBType('1h 30m')).toBe('movie');
-        });
+test('HTML scope excludes recommendations and unrelated links and handles watchlists', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  const list = page([edge(1), edge(2)], 2).data.list;
+  const html = `<script id="__NEXT_DATA__">${JSON.stringify({ props: { pageProps: { mainColumnData: { list }, recommendation: edge(5).title } } })}</script><a href="/title/tt7">Other</a>`;
+  const upstream = spyFetch().mockImplementation(async () => new Response(html));
+  for (const id of ['ls123', 'ur123'])
+    expect((await fetchIMDBList(id)).map((i) => i.imdbId)).toEqual(['tt1', 'tt2']);
+  expect(upstream.mock.calls[1][0].toString()).toContain('/user/ur123/watchlist');
+  expect(parseIMDBListPage('<a href="/title/tt7">Other</a>')).toEqual([]);
+});
 
-        test('identifies Mini Series', () => {
-            expect(parseIMDBType('TV Mini Series')).toBe('tvMiniSeries');
-            expect(parseIMDBType('Mini-Series')).toBe('tvMiniSeries');
-        });
-    });
+test('numbered HTML pages follow the list total and preserve types', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  const upstream = spyFetch().mockImplementation(async (url) => {
+    const n = new URL(String(url)).searchParams.has('page') ? 2 : 1;
+    return new Response(
+      `<h1>Shows</h1><div data-testid="list-page-mc-total-items">2 titles</div><li data-testid="list-page-mc-list-item"><a href="/title/tt${n}/">${n}. Show ${n}</a> 2020 TV Mini Series</li>`
+    );
+  });
+  const items = await fetchIMDBList('ls123');
+  expect(items.map((i) => i.title)).toEqual(['Show 1', 'Show 2']);
+  expect(items[0].type).toBe('tvMiniSeries');
+  expect(upstream).toHaveBeenCalledTimes(2);
+});
 
-    describe('filterTVShows', () => {
-        test('filters only TV Series and Mini Series', () => {
-            const items = [
-                { imdbId: '1', title: 'Show 1', type: 'tvSeries' },
-                { imdbId: '2', title: 'Movie 1', type: 'movie' },
-                { imdbId: '3', title: 'Mini Series 1', type: 'tvMiniSeries' },
-                { imdbId: '4', title: 'Unknown', type: 'unknown' },
-            ] as any;
+test('JSON-LD requires the identified list and valid total', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  const list = {
+    '@type': 'ItemList',
+    url: 'https://www.imdb.com/list/ls123/',
+    numberOfItems: 1,
+    itemListElement: [
+      { position: 1, item: { url: '/title/tt1/', name: 'One', '@type': 'TVSeries' } },
+    ],
+  };
+  spyFetch().mockImplementation(
+    async () => new Response(`<script type="application/ld+json">${JSON.stringify(list)}</script>`)
+  );
+  expect((await fetchIMDBList('ls123'))[0].title).toBe('One');
+  await expect(fetchIMDBList('ls124')).rejects.toMatchObject({ status: 503 });
+});
 
-            const result = filterTVShows(items);
-            expect(result).toHaveLength(2);
-            expect(result.map(i => i.imdbId)).toEqual(['1', '3']);
-        });
-    });
+test('sorts globally before logical paging or caps without mutating the cached order', () => {
+  const items = Array.from({ length: 1000 }, (_, i) => ({
+    imdbId: `tt${i + 1}`,
+    title: `Title ${i + 1}`,
+    type: 'movie' as const,
+    position: i + 1,
+    year: i < 3 ? 2022 : undefined,
+    added: i === 1 ? '2024-01-01' : undefined,
+  }));
+  expect(
+    selectItems(items, { fetchAll: false, page: 2, sort: 'title', order: 'desc' })[0].imdbId
+  ).toBe('tt750');
+  expect(selectItems(items, { maxItems: 2, sort: 'year', order: 'desc' })).toEqual(
+    items.slice(0, 2)
+  );
+  expect(selectItems(items, { sort: 'added', maxItems: 1 })).toEqual([items[1]]);
+  expect(selectItems(items, { fetchAll: false })).toHaveLength(250);
+  expect(items[0].imdbId).toBe('tt1');
+});
 
-    describe('filterPotentialTVShows', () => {
-        test('includes Unknown types', () => {
-            const items = [
-                { imdbId: '1', title: 'Show 1', type: 'tvSeries' },
-                { imdbId: '2', title: 'Movie 1', type: 'movie' },
-                { imdbId: '3', title: 'Mini Series 1', type: 'tvMiniSeries' },
-                { imdbId: '4', title: 'Unknown', type: 'unknown' },
-            ] as any;
-
-            const result = filterPotentialTVShows(items);
-            expect(result).toHaveLength(3);
-            expect(result.map(i => i.imdbId)).toEqual(['1', '3', '4']);
-        });
-    });
-
-    describe('parseIMDBListPage', () => {
-        test('parses items from NEXT_DATA json', () => {
-             const htmlSimple = `
-                <html>
-                <script id="__NEXT_DATA__">
-                    {
-                        "someList": [
-                            {
-                                "id": "tt1234567",
-                                "titleText": { "text": "Test Series" },
-                                "titleType": { "id": "tvSeries" },
-                                "releaseYear": { "year": 2023 }
-                            },
-                             {
-                                "id": "tt7654321",
-                                "titleText": { "text": "Test Movie" },
-                                "titleType": { "id": "movie" },
-                                "releaseYear": { "year": 2020 }
-                            }
-                        ]
-                    }
-                </script>
-                </html>
-            `;
-
-            const results = parseIMDBListPage(htmlSimple);
-            expect(results).toHaveLength(2);
-            expect(results[0]).toEqual({ imdbId: 'tt1234567', title: 'Test Series', type: 'tvSeries', year: 2023 });
-            expect(results[1]).toEqual({ imdbId: 'tt7654321', title: 'Test Movie', type: 'movie', year: 2020 });
-        });
-    });
-
-    describe('extractListMetadata', () => {
-        test('extracts total from NEXT_DATA', () => {
-            const html = `
-                <html>
-                <script id="__NEXT_DATA__">
-                    {
-                        "props": {
-                            "pageProps": {
-                                "mainColumnData": {
-                                    "list": {
-                                        "titleListItemSearch": {
-                                            "total": 1000
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                </script>
-                </html>
-            `;
-            const { totalItems } = extractListMetadata(html);
-            expect(totalItems).toBe(1000);
-        });
-
-        test('returns 0 when no count found', () => {
-            const html = `<html><body><div>Some random content</div></body></html>`;
-            const { totalItems } = extractListMetadata(html);
-            expect(totalItems).toBe(0);
-        });
-    });
-
-    describe('fetchIMDBList pagination', () => {
-        // Helper to generate mock HTML page with items - uses NEXT_DATA structure
-        function generateMockPage(startIndex: number, count: number, totalItems: number): string {
-            const items = [];
-            for (let i = 0; i < count; i++) {
-                const idx = startIndex + i;
-                items.push({
-                    id: `tt${String(idx).padStart(7, '0')}`,
-                    titleText: { text: `Title ${idx}` },
-                    titleType: { id: idx % 3 === 0 ? 'tvSeries' : 'movie' },
-                    releaseYear: { year: 2020 + (idx % 5) }
-                });
-            }
-            // Must include proper NEXT_DATA structure with titleListItemSearch.total for metadata extraction
-            const nextData = {
-                props: {
-                    pageProps: {
-                        mainColumnData: {
-                            list: {
-                                titleListItemSearch: {
-                                    total: totalItems
-                                }
-                            }
-                        }
-                    }
-                },
-                items: items
-            };
-            return `
-                <html>
-                <body>Mock IMDB list page</body>
-                <script id="__NEXT_DATA__">${JSON.stringify(nextData)}</script>
-                </html>
-            `;
-        }
-
-        // Store original fetch
-        const originalFetch = globalThis.fetch;
-        let fetchCallCount = 0;
-        let lastFetchUrls: string[] = [];
-
-        beforeAll(() => {
-            // Mock fetch for testing - use page=N parameter (IMDB's actual format)
-            globalThis.fetch = mock(async (url: string | URL | Request) => {
-                fetchCallCount++;
-                const urlStr = url.toString();
-                lastFetchUrls.push(urlStr);
-
-                // Parse the page parameter (IMDB uses page=1, page=2, etc.)
-                const urlObj = new URL(urlStr);
-                const pageNum = parseInt(urlObj.searchParams.get('page') || '1', 10);
-
-                // Total of 1000 items, 250 per page
-                const totalItems = 1000;
-                const itemsPerPage = 250;
-                const pageStart = (pageNum - 1) * itemsPerPage + 1;
-                const itemsOnPage = Math.min(itemsPerPage, totalItems - pageStart + 1);
-
-                if (itemsOnPage <= 0) {
-                    // Empty page
-                    return new Response(generateMockPage(pageStart, 0, totalItems), { status: 200 });
-                }
-
-                return new Response(generateMockPage(pageStart, itemsOnPage, totalItems), { status: 200 });
-            }) as typeof fetch;
-        });
-
-        afterAll(() => {
-            globalThis.fetch = originalFetch;
-        });
-
-        test('fetchAll=true fetches all 1000 items across 4 pages', async () => {
-            fetchCallCount = 0;
-            lastFetchUrls = [];
-
-            const items = await fetchIMDBList('ls123456789', { fetchAll: true });
-
-            // Should have fetched 4 pages (1000 items / 250 per page)
-            expect(fetchCallCount).toBe(4);
-            expect(items.length).toBe(1000);
-
-            // Check first and last items
-            expect(items[0].imdbId).toBe('tt0000001');
-            expect(items[999].imdbId).toBe('tt0001000');
-        });
-
-        test('fetchAll=false returns only first page (250 items)', async () => {
-            fetchCallCount = 0;
-            lastFetchUrls = [];
-
-            const items = await fetchIMDBList('ls123456789', { fetchAll: false });
-
-            // Should have fetched only 1 page
-            expect(fetchCallCount).toBe(1);
-            expect(items.length).toBe(250);
-
-            // Check it's the first page
-            expect(items[0].imdbId).toBe('tt0000001');
-            expect(items[249].imdbId).toBe('tt0000250');
-        });
-
-        test('maxItems=500 limits to 500 items', async () => {
-            fetchCallCount = 0;
-            lastFetchUrls = [];
-
-            const items = await fetchIMDBList('ls123456789', { fetchAll: true, maxItems: 500 });
-
-            // Should have fetched 2 pages (500 items / 250 per page)
-            expect(fetchCallCount).toBe(2);
-            expect(items.length).toBe(500);
-        });
-
-        test('page=2 with fetchAll=false fetches only page 2', async () => {
-            fetchCallCount = 0;
-            lastFetchUrls = [];
-
-            const items = await fetchIMDBList('ls123456789', { fetchAll: false, page: 2 });
-
-            // Should have fetched only 1 page
-            expect(fetchCallCount).toBe(1);
-
-            // URL should have page=2
-            expect(lastFetchUrls[0]).toContain('page=2');
-
-            // Items should be from page 2 (251-500)
-            expect(items[0].imdbId).toBe('tt0000251');
-            expect(items.length).toBe(250);
-        });
-
-        test('default behavior (no options) fetches all pages', async () => {
-            fetchCallCount = 0;
-            lastFetchUrls = [];
-
-            const items = await fetchIMDBList('ls123456789');
-
-            // Should have fetched all 4 pages
-            expect(fetchCallCount).toBe(4);
-            expect(items.length).toBe(1000);
-        });
-    });
+test('series and mini-series are distinct from episodes, specials and unknowns', () => {
+  const items = [
+    'TV Series',
+    'TV Mini-Series',
+    'TV Special',
+    'TV Episode',
+    '1h 22m',
+    '12 eps',
+    '',
+  ].map((label, i) => ({ imdbId: `tt${i}`, title: label, type: parseIMDBType(label) }));
+  expect(filterTVShows(items).map((i) => i.imdbId)).toEqual(['tt0', 'tt1', 'tt5']);
+  expect(filterPotentialTVShows(items).map((i) => i.imdbId)).toEqual(['tt0', 'tt1', 'tt5', 'tt6']);
 });

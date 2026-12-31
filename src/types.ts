@@ -15,8 +15,31 @@ export interface SonarrSeries {
 export interface IMDBItem {
   imdbId: string;
   title: string;
-  type: 'movie' | 'tvSeries' | 'tvMiniSeries' | 'tvSpecial' | 'video' | 'short' | 'unknown';
+  type:
+    | 'movie'
+    | 'tvSeries'
+    | 'tvMiniSeries'
+    | 'tvEpisode'
+    | 'tvSpecial'
+    | 'video'
+    | 'short'
+    | 'unknown';
   year?: number;
+  position?: number;
+  added?: string;
+}
+
+export interface ListId {
+  type: 'user' | 'list';
+  id: string;
+}
+
+export interface ListPage {
+  items: IMDBItem[];
+  total: number;
+  id?: string;
+  revision?: string;
+  next?: string;
 }
 
 /**
@@ -38,7 +61,7 @@ export interface TMDBSearchResult {
 export interface TMDBExternalIds {
   id: number;
   imdb_id?: string;
-  tvdb_id?: number;
+  tvdb_id?: number | null;
   tvrage_id?: number | null;
 }
 

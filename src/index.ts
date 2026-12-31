@@ -1,299 +1,161 @@
+import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
-import dotenv from 'dotenv';
-import { fetchIMDBList, filterTVShows } from './imdb.js';
-import { isTMDBConfigured, getCacheStats, clearCache, convertToSonarrFormat } from './tvdb.js';
+import { clearCache, getCacheStats, ServiceError } from './cache.js';
+import { getList, parseListId, selectItems } from './imdb.js';
+import { isTMDBConfigured, sonarrView } from './tvdb.js';
 
-dotenv.config();
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
-
-// Middleware for JSON responses
 app.use(express.json());
 
-// Request logging
-app.use((req: Request, _res: Response, next: NextFunction) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
-  next();
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', tmdbConfigured: isTMDBConfigured(), cache: getCacheStats() });
 });
 
-/**
- * Health check endpoint
- */
-app.get('/health', (_req: Request, res: Response) => {
-  res.json({
-    status: 'ok',
-    tmdbConfigured: isTMDBConfigured(),
-    cache: getCacheStats(),
-  });
-});
-
-/**
- * API documentation
- */
-app.get('/', (_req: Request, res: Response) => {
-  const baseUrl = process.env.BASE_URL || `http://localhost:${PORT}`;
+app.get('/', (_req, res) => {
+  const base = process.env.BASE_URL || `http://localhost:${PORT}`;
+  function endpoint(path: string, kind: 'tv' | 'movies' | 'metadata' = 'metadata') {
+    const url = `${base}/${path}${kind === 'metadata' ? '' : `/${kind}`}`;
+    return {
+      url,
+      description:
+        kind === 'tv'
+          ? 'TV series in Sonarr format'
+          : kind === 'movies'
+            ? 'Movies for Radarr (Steven Lu)'
+            : 'Public IMDb titles with metadata',
+      sonarrCompatible: kind === 'tv',
+    };
+  }
   res.json({
     name: 'IMDB API for Sonarr',
-    description: 'Convert IMDB watchlists to Sonarr-compatible custom list format',
     version: '0.7.1',
+    description: 'Convert public IMDb lists to Sonarr and Radarr import lists',
     endpoints: {
-      watchlist: {
-        url: `${baseUrl}/watchlist/{userId}`,
-        description: 'Get all items from IMDB watchlist with complete metadata',
-        example: `${baseUrl}/watchlist/ur12345678`,
-      },
-      watchlistTV: {
-        url: `${baseUrl}/watchlist/{userId}/tv`,
-        description: 'Get TV shows from watchlist in Sonarr format (JSON array)',
-        example: `${baseUrl}/watchlist/ur12345678/tv`,
-        sonarrCompatible: true,
-      },
-      list: {
-        url: `${baseUrl}/list/{listId}`,
-        description: 'Get all items from IMDB list with complete metadata',
-        example: `${baseUrl}/list/ls036390872`,
-      },
-      listTV: {
-        url: `${baseUrl}/list/{listId}/tv`,
-        description: 'Get TV shows from IMDB list in Sonarr format (JSON array)',
-        example: `${baseUrl}/list/ls036390872/tv`,
-        sonarrCompatible: true,
-      },
+      watchlist: endpoint('watchlist/{userId}'),
+      watchlistTV: endpoint('watchlist/{userId}', 'tv'),
+      watchlistMovies: endpoint('watchlist/{userId}', 'movies'),
+      list: endpoint('list/{listId}'),
+      listTV: endpoint('list/{listId}', 'tv'),
+      listMovies: endpoint('list/{listId}', 'movies'),
+      feedTV: endpoint('feed', 'tv'),
+      feedMovies: endpoint('feed', 'movies'),
     },
-    requirements: {
-      imdb: 'Your IMDB watchlist must be set to PUBLIC',
-      tmdb: 'TMDB_API_KEY environment variable must be set (free at themoviedb.org)',
-    },
+    requirements: { imdb: 'Public list or watchlist', tmdb: 'TMDB_API_KEY required for /tv' },
     notes: {
-      formats: {
-        base: 'Base endpoints (/watchlist, /list) return raw IMDB metadata',
-        sonarr: '/tv endpoints return Sonarr-compatible format with TVDB IDs',
-      },
+      formats: { base: 'Metadata object with items[]', sonarr: 'Bare JSON array with TVDB IDs' },
+      sorting: 'sort=position|added|title|year and order=asc|desc (default position ascending)',
       pagination: {
-        fetchAll:
-          'By default, all pages are fetched and merged. Use ?fetchAll=false to get only the first page (250 items)',
-        maxItems: 'Use ?maxItems=N to limit total items fetched (works with fetchAll=true)',
-        page: 'Use ?page=N to fetch a specific page (1-indexed, only when fetchAll=false)',
-        legacy: 'Also supports ?limit=N&offset=N for slicing the final result set',
+        fetchAll: 'false selects a 250-item page of the sorted snapshot',
+        page: '1-based, requires fetchAll=false',
+        maxItems: 'Cap sorted entries before TV filtering',
+        legacy: 'offset and limit slice the filtered result',
       },
+      cache:
+        'X-IMDb-Cache and X-IMDb-Age (seconds) describe the last complete snapshot. Retry 503 responses after Retry-After.',
     },
   });
 });
 
-/**
- * WATCHLIST ENDPOINTS
- */
-
-/**
- * Get all items from IMDB watchlist with complete metadata
- */
-app.get('/watchlist/:userId', async (req: Request, res: Response) => {
-  try {
-    const { userId } = req.params;
-
-    // Pagination options
-    const fetchAll = req.query.fetchAll !== 'false'; // Default: true
-    const maxItems = req.query.maxItems
-      ? Math.max(1, parseInt(String(req.query.maxItems), 10))
-      : undefined;
-    const page =
-      !fetchAll && req.query.page ? Math.max(1, parseInt(String(req.query.page), 10)) : undefined;
-
-    const items = await fetchIMDBList(userId, { fetchAll, maxItems, page });
-
-    // Optional pagination
-    const limit = req.query.limit ? Math.max(0, parseInt(String(req.query.limit), 10)) : undefined;
-    const offset = req.query.offset ? Math.max(0, parseInt(String(req.query.offset), 10)) : 0;
-    const paged =
-      typeof limit === 'number' && limit > 0 ? items.slice(offset, offset + limit) : items;
-
-    res.json({
-      userId,
-      totalItems: items.length,
-      offset,
-      limit: limit ?? null,
-      items: paged,
-    });
-  } catch (error) {
-    console.error('[API] Error fetching watchlist:', error);
-    res.status(500).json({
-      error: 'Failed to fetch watchlist',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
+function options(query: Request['query']) {
+  function integer(key: string, min: number) {
+    const value = query[key];
+    if (value === undefined) return;
+    if (
+      typeof value !== 'string' ||
+      !/^\d+$/.test(value) ||
+      !Number.isSafeInteger(Number(value)) ||
+      Number(value) < min
+    )
+      throw new ServiceError(400, `Invalid ${key}`);
+    return Number(value);
   }
-});
+  function choice<T extends string>(key: string, values: readonly T[]): T {
+    const value = query[key];
+    if (value === undefined) return values[0];
+    const match = values.find((option) => option === value);
+    if (!match) throw new ServiceError(400, `Invalid ${key}`);
+    return match;
+  }
+  const fetchAll = choice('fetchAll', ['true', 'false']) === 'true';
+  const page = integer('page', 1);
+  const maxItems = integer('maxItems', 1);
+  if ((fetchAll && page !== undefined) || (!fetchAll && maxItems !== undefined))
+    throw new ServiceError(400, 'Use page with fetchAll=false or maxItems with fetchAll=true');
+  return {
+    fetchAll,
+    page,
+    maxItems,
+    sort: choice('sort', ['position', 'added', 'title', 'year']),
+    order: choice('order', ['asc', 'desc']),
+    offset: integer('offset', 0) ?? 0,
+    limit: integer('limit', 0),
+  };
+}
 
-/**
- * Get TV shows from IMDB watchlist in Sonarr-compatible format
- */
-app.get('/watchlist/:userId/tv', async (req: Request, res: Response) => {
-  try {
-    const { userId } = req.params;
-
-    if (!isTMDBConfigured()) {
-      return res.status(503).json({
-        error: 'TMDB API key not configured',
-        message: 'Set TMDB_API_KEY env variable to enable Sonarr format with TVDB IDs.',
+function listRoute(kind: 'metadata' | 'tv' | 'movies') {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { userId, listId } = req.params;
+      const id = userId ?? listId ?? process.env.IMDBARR_SOURCE_ID;
+      const opts = options(req.query);
+      if (!userId && !listId && (!id || !parseListId(id)))
+        throw new ServiceError(503, 'No valid feed source configured');
+      if (!parseListId(id)) throw new ServiceError(400, 'Invalid IMDb list or watchlist ID');
+      if (kind === 'tv' && !isTMDBConfigured())
+        throw new ServiceError(503, 'TMDB API key not configured');
+      const snapshot = await getList(id);
+      const items = selectItems(snapshot.value, opts);
+      const { offset, limit } = opts;
+      res.set({
+        'X-IMDb-Cache': snapshot.state,
+        'X-IMDb-Age': String(snapshot.age),
+        'Cache-Control': 'no-store',
       });
+      if (kind === 'tv') {
+        const view = await sonarrView(items, offset, limit);
+        snapshot.assertCurrent();
+        res.set('X-TMDB-Stale', String(view.stale));
+        res.json(view.series);
+      } else if (kind === 'movies') {
+        const movies = items.filter((item) => item.type === 'movie');
+        res.json(
+          movies
+            .slice(offset, limit === undefined ? undefined : offset + limit)
+            .map((item) => ({ imdb_id: item.imdbId, title: item.title }))
+        );
+      } else {
+        res.json({
+          userId,
+          listId,
+          totalItems: items.length,
+          offset,
+          limit: limit ?? null,
+          items: items.slice(offset, limit === undefined ? undefined : offset + limit),
+        });
+      }
+    } catch (error) {
+      next(error);
     }
+  };
+}
 
-    // Pagination options
-    const fetchAll = req.query.fetchAll !== 'false'; // Default: true
-    const maxItems = req.query.maxItems
-      ? Math.max(1, parseInt(String(req.query.maxItems), 10))
-      : undefined;
-    const page =
-      !fetchAll && req.query.page ? Math.max(1, parseInt(String(req.query.page), 10)) : undefined;
-
-    const allItems = await fetchIMDBList(userId, { fetchAll, maxItems, page });
-    const tvShows = filterTVShows(allItems);
-
-    // Optional pagination
-    const limit = req.query.limit ? Math.max(0, parseInt(String(req.query.limit), 10)) : undefined;
-    const offset = req.query.offset ? Math.max(0, parseInt(String(req.query.offset), 10)) : 0;
-    const paged =
-      typeof limit === 'number' && limit > 0 ? tvShows.slice(offset, offset + limit) : tvShows;
-
-    // Convert to Sonarr format
-    const sonarrSeries = await convertToSonarrFormat(paged);
-
-    // Return array directly for Sonarr compatibility
-    res.json(sonarrSeries);
-  } catch (error) {
-    console.error('[API] Error fetching watchlist TV shows:', error);
-    res.status(500).json({
-      error: 'Failed to fetch watchlist TV shows',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * LIST ENDPOINTS
- */
-
-/**
- * Get all items from IMDB list with complete metadata
- */
-app.get('/list/:listId', async (req: Request, res: Response) => {
-  try {
-    const { listId } = req.params;
-
-    // Pagination options
-    const fetchAll = req.query.fetchAll !== 'false'; // Default: true
-    const maxItems = req.query.maxItems
-      ? Math.max(1, parseInt(String(req.query.maxItems), 10))
-      : undefined;
-    const page =
-      !fetchAll && req.query.page ? Math.max(1, parseInt(String(req.query.page), 10)) : undefined;
-
-    const items = await fetchIMDBList(listId, { fetchAll, maxItems, page });
-
-    // Optional pagination
-    const limit = req.query.limit ? Math.max(0, parseInt(String(req.query.limit), 10)) : undefined;
-    const offset = req.query.offset ? Math.max(0, parseInt(String(req.query.offset), 10)) : 0;
-    const paged =
-      typeof limit === 'number' && limit > 0 ? items.slice(offset, offset + limit) : items;
-
-    res.json({
-      listId,
-      totalItems: items.length,
-      offset,
-      limit: limit ?? null,
-      items: paged,
-    });
-  } catch (error) {
-    console.error('[API] Error fetching list:', error);
-    res.status(500).json({
-      error: 'Failed to fetch list',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * Get TV shows from IMDB list in Sonarr-compatible format
- */
-app.get('/list/:listId/tv', async (req: Request, res: Response) => {
-  try {
-    const { listId } = req.params;
-
-    if (!isTMDBConfigured()) {
-      return res.status(503).json({
-        error: 'TMDB API key not configured',
-        message: 'Set TMDB_API_KEY env variable to enable Sonarr format with TVDB IDs.',
-      });
-    }
-
-    // Pagination options
-    const fetchAll = req.query.fetchAll !== 'false'; // Default: true
-    const maxItems = req.query.maxItems
-      ? Math.max(1, parseInt(String(req.query.maxItems), 10))
-      : undefined;
-    const page =
-      !fetchAll && req.query.page ? Math.max(1, parseInt(String(req.query.page), 10)) : undefined;
-
-    const items = await fetchIMDBList(listId, { fetchAll, maxItems, page });
-    const tvShows = filterTVShows(items);
-
-    // Optional pagination
-    const limit = req.query.limit ? Math.max(0, parseInt(String(req.query.limit), 10)) : undefined;
-    const offset = req.query.offset ? Math.max(0, parseInt(String(req.query.offset), 10)) : 0;
-    const paged =
-      typeof limit === 'number' && limit > 0 ? tvShows.slice(offset, offset + limit) : tvShows;
-
-    const sonarrSeries = await convertToSonarrFormat(paged);
-
-    // Return array directly for Sonarr compatibility
-    res.json(sonarrSeries);
-  } catch (error) {
-    console.error('[API] Error fetching list TV shows:', error);
-    res.status(500).json({
-      error: 'Failed to fetch list TV shows',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * Admin endpoint to clear cache
- */
-app.post('/admin/cache/clear', (_req: Request, res: Response) => {
+app.get(['/watchlist/:userId', '/list/:listId'], listRoute('metadata'));
+app.get(['/watchlist/:userId/tv', '/list/:listId/tv', '/feed/tv'], listRoute('tv'));
+app.get(['/watchlist/:userId/movies', '/list/:listId/movies', '/feed/movies'], listRoute('movies'));
+app.post('/admin/cache/clear', (_req, res) => {
   clearCache();
   res.json({ message: 'Cache cleared', stats: getCacheStats() });
 });
-
-/**
- * Error handler
- */
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('[Error]', err);
-  res.status(500).json({
-    error: 'Internal server error',
-    message: err.message,
-  });
+app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (error instanceof ServiceError) {
+    if (error.retryAfter) res.set('Retry-After', String(error.retryAfter));
+    res.status(error.status).json({ error: error.message });
+  } else {
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
-// Start server
-app.listen(PORT, () => {
-  const tmdbStatus = isTMDBConfigured() ? '✓ Configured' : '✗ Not configured (set TMDB_API_KEY)';
-  const tmdbStatusPadded = tmdbStatus.padEnd(36);
-  console.log(`
-╔════════════════════════════════════════════════════════════════╗
-║        IMDB API for Sonarr                                     ║
-╠════════════════════════════════════════════════════════════════╣
-║  Server running at http://localhost:${PORT.toString().padEnd(27)}║
-║                                                                ║
-║  Endpoints:                                                    ║
-║    GET /                         - API documentation           ║
-║    GET /watchlist/:userId        - Metadata                    ║
-║    GET /watchlist/:userId/tv     - TV shows (Sonarr format)    ║
-║    GET /list/:listId             - Metadata                    ║
-║    GET /list/:listId/tv          - TV shows (Sonarr format)    ║
-║                                                                ║
-║  TMDB API: ${tmdbStatusPadded}                ║
-╚════════════════════════════════════════════════════════════════╝
-  `);
-});
-
+if (require.main === module)
+  app.listen(PORT, () => console.log(`imdbarr listening on port ${PORT}`));
 export default app;
