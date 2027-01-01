@@ -60,15 +60,28 @@ function parseHtml(html: string, source?: ListId): ListPage {
       position: Number(label.match(/^(\d+)\.\s+/)?.[1]) || undefined,
     });
   });
-  if (items.length || total === 0)
-    return { items, total, id: list?.id, revision: list?.lastModifiedDate };
+  const page = { items, total, id: list?.id, revision: list?.lastModifiedDate };
+  if (!source || total === 0 || (items.length && !items.some((row) => row.type === 'unknown')))
+    return page;
+  const path = source.type === 'user' ? `/user/${source.id}/watchlist` : `/list/${source.id}`;
   for (const script of $('script[type="application/ld+json"]').toArray()) {
     const data = json($(script).text());
     if (data?.['@type'] !== 'ItemList' || !Array.isArray(data.itemListElement)) continue;
-    const url = new URL(data.url ?? '', 'https://www.imdb.com');
-    const path = source?.type === 'user' ? `/user/${source.id}/watchlist` : `/list/${source?.id}`;
-    if (!source || url.hostname !== 'www.imdb.com' || url.pathname.replace(/\/$/, '') !== path)
-      continue;
+    if (typeof data.url !== 'string' || !URL.canParse(data.url, 'https://www.imdb.com')) continue;
+    const url = new URL(data.url, 'https://www.imdb.com');
+    if (url.hostname !== 'www.imdb.com' || url.pathname.replace(/\/$/, '') !== path) continue;
+    if (items.length) {
+      const types = new Map<string, IMDBItem['type']>();
+      for (const entry of data.itemListElement) {
+        const item = entry?.item;
+        const id = typeof item?.url === 'string' && item.url.match(/\/title\/(tt\d+)\b/)?.[1];
+        if (id && typeof item['@type'] === 'string') types.set(id, titleType(item['@type']));
+      }
+      for (const row of items) {
+        if (row.type === 'unknown') row.type = types.get(row.imdbId) ?? row.type;
+      }
+      return page;
+    }
     for (const { item, position } of data.itemListElement) {
       const imdbId = item.url.match(/\/title\/(tt\d+)\b/)?.[1];
       items.push({
@@ -79,9 +92,9 @@ function parseHtml(html: string, source?: ListId): ListPage {
         year: Number(item.datePublished?.slice(0, 4)) || undefined,
       });
     }
-    return { items, total: Number.isSafeInteger(total) ? total : data.numberOfItems };
+    return { ...page, total: Number.isSafeInteger(total) ? total : data.numberOfItems };
   }
-  return { items, total };
+  return page;
 }
 
 export function parseIMDBListPage(html: string) {

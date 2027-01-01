@@ -167,7 +167,7 @@ export function cached<T>(
       age: Math.floor((Date.now() - saved) / 1000),
       assertCurrent() {
         checkGeneration();
-        if (read(path)?.saved !== saved)
+        if (read(path)?.saved !== saved || Date.now() - saved >= policy.maxAge * 1000)
           throw new ServiceError(503, 'Snapshot no longer available', 1);
       },
     };

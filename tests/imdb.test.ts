@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import * as imdb from '../src/imdb';
 const {
   parseListId,
@@ -114,6 +114,46 @@ test('HTML scope excludes recommendations and unrelated links and handles watchl
   expect(parseIMDBListPage('<a href="/title/tt7">Other</a>')).toEqual([]);
 });
 
+test('a same-size reorder between unversioned pages preserves the complete snapshot', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  let now = Date.now();
+  spyOn(Date, 'now').mockImplementation(() => now);
+  let refreshing = false;
+  let order = [1, 2, 3];
+  spyFetch().mockImplementation(async (url) => {
+    const second = String(url).includes('page=2');
+    if (refreshing && second) order = [2, 3, 1];
+    const rows = order.map(
+      (id, i) =>
+        `<li data-testid="list-page-mc-list-item"><a href="/title/tt${id}/">${i + 1}. Show ${id}</a></li>`
+    );
+    const visible = !refreshing ? rows : second ? rows.slice(2) : rows.slice(0, 2);
+    return new Response(
+      `<div data-testid="list-page-mc-total-items">3 titles</div>${visible.join('')}`
+    );
+  });
+  const original = await imdb.getList('ls123');
+  refreshing = true;
+  now += 1800_000;
+  const result = await imdb.getList('ls123');
+  expect(result.state).toBe('stale');
+  expect(result.value).toEqual(original.value);
+  expect((await fetchIMDBList('ls123')).map((item) => item.imdbId)).toEqual(['tt1', 'tt2', 'tt3']);
+});
+
+test('a temporary reorder affecting only the last page cannot drop a title', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  let moved = true;
+  spyFetch().mockImplementation(async (url) => {
+    const second = String(url).includes('page=2');
+    const id = second && !moved ? 2 : 1;
+    if (second) moved = false;
+    return new Response(`<div data-testid="list-page-mc-total-items">2 titles</div>
+      <li data-testid="list-page-mc-list-item"><a href="/title/tt${id}/">${second ? 2 : 1}. Show ${id}</a></li>`);
+  });
+  await expect(fetchIMDBList('ls123')).rejects.toMatchObject({ status: 503 });
+});
+
 test('numbered HTML pages follow the list total and preserve types', async () => {
   process.env.IMDB_SOURCE = 'html';
   const upstream = spyFetch().mockImplementation(async (url) => {
@@ -125,7 +165,27 @@ test('numbered HTML pages follow the list total and preserve types', async () =>
   const items = await fetchIMDBList('ls123');
   expect(items.map((i) => i.title)).toEqual(['Show 1', 'Show 2']);
   expect(items[0].type).toBe('tvMiniSeries');
-  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(upstream).toHaveBeenCalledTimes(4);
+});
+
+test('only matching JSON-LD types enrich unknown HTML rows without adding titles', async () => {
+  process.env.IMDB_SOURCE = 'html';
+  const html = `<div data-testid="list-page-mc-total-items">2 titles</div>
+    <li data-testid="list-page-mc-list-item"><a href="/title/tt1/">1. One</a> 2020 59m</li>
+    <li data-testid="list-page-mc-list-item"><a href="/title/tt2/">2. Two</a> TV Series</li>
+    <script type="application/ld+json">{"@type":"ItemList","url":"/list/ls999/","itemListElement":[
+      {"item":{"url":"/title/tt1/","@type":"TVSeries"}}
+    ]}</script>
+    <script type="application/ld+json">{"@type":"ItemList","url":"/list/ls123/","itemListElement":[
+      {"item":{"url":"/title/tt3/","@type":"Movie"}},
+      {"item":{"url":"/title/tt2/","@type":"Movie"}},
+      {"item":{"url":"/title/tt1/","name":"Other","@type":"Movie"}}
+    ]}</script>`;
+  spyFetch().mockResolvedValueOnce(new Response(html));
+  expect(await fetchIMDBList('ls123')).toEqual([
+    { imdbId: 'tt1', position: 1, title: 'One', type: 'movie', year: 2020 },
+    { imdbId: 'tt2', position: 2, title: 'Two', type: 'tvSeries', year: undefined },
+  ]);
 });
 
 test('JSON-LD requires the identified list and valid total', async () => {

@@ -48,6 +48,18 @@ test('coalesces, reads the saved result on restart and never extends its age on 
   await expect(cached('one', policy, fail)).rejects.toMatchObject({ status: 503 });
 });
 
+test('a cooldown cannot extend a snapshot past its maximum age during conversion', async () => {
+  await cached('one', policy, async () => 'first');
+  now += 119_000;
+  const stale = await cached('one', policy, async () => {
+    throw Error('timeout');
+  });
+  stale.assertCurrent();
+  now += 1_000;
+  expect(stale.assertCurrent).toThrow('Snapshot no longer available');
+  await expect(cached('one', policy, async () => 'next')).rejects.toMatchObject({ status: 503 });
+});
+
 test('a corrupt file is a miss, and clear fences pending writes', async () => {
   await cached('one', policy, async () => 'first');
   writeFileSync(join(dir, readdirSync(dir)[0]), '{');
@@ -94,11 +106,36 @@ test('a confirmed private list invalidates its previous content', async () => {
   ).rejects.toMatchObject({ status: 503 });
 });
 
+test('ordinary list text cannot trigger a provider cooldown', async () => {
+  const html = '<html><h1>CAPTCHA research</h1><p>Robot Check</p></html>';
+  spyFetch().mockImplementation(async () => new Response(html));
+  for (const id of ['ls1', 'ls2']) {
+    expect(await request('imdb', `https://www.imdb.com/list/${id}/`)).toBe(html);
+  }
+});
+
+for (const script of [
+  '<script src="https://example.captcha.awswaf.com/key/captcha.js"></script>',
+  '<script>AwsWafCaptcha.renderCaptcha(document.querySelector("#verify"), {})</script>',
+]) {
+  test(`AWS CAPTCHA pauses requests even with a custom container: ${script}`, async () => {
+    const upstream = spyFetch().mockResolvedValueOnce(
+      new Response(`<div id="verify"></div>${script}`)
+    );
+    for (const id of ['ls1', 'ls2']) {
+      await expect(request('imdb', `https://www.imdb.com/list/${id}/`)).rejects.toMatchObject({
+        status: 503,
+      });
+    }
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+}
+
 for (const status of [202, 403, 429, 200]) {
   test(`provider cooldown survives clear after ${status} challenge or throttle`, async () => {
     const upstream = spyFetch().mockImplementation(
       async () =>
-        new Response('<html>captcha</html>', {
+        new Response('<html><form action="/errors/validateCaptcha"></form></html>', {
           status,
           headers: {
             'Retry-After': status === 429 ? new Date(now + 300_000).toUTCString() : '300',

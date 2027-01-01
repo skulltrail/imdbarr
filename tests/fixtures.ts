@@ -55,6 +55,7 @@ export function page(
 ) {
   const list = {
     id: 'ls123',
+    lastModifiedDate: '2024-01-01T00:00:00Z',
     author: { userId: 'ur123' },
     titleListItemSearch: {
       total,

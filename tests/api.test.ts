@@ -104,6 +104,23 @@ test('routes share a snapshot and sort before raw caps, TV filtering and offset-
   expect((await request(app).post('/admin/cache/clear')).body.stats.keys).toBe(0);
 });
 
+test('legacy list and watchlist URLs treat limit=0 as unlimited', async () => {
+  spyFetch().mockImplementation(async (url, init) => {
+    if (init?.method === 'POST') {
+      const watch = !!JSON.parse(String(init.body)).variables.userId;
+      return Response.json(page([edge(1)], 1, null, watch));
+    }
+    if (String(url).includes('/find/')) return Response.json({ tv_results: [{ id: 55 }] });
+    return Response.json({ tvdb_id: 123 });
+  });
+  for (const path of ['/list/ls123', '/watchlist/ur123']) {
+    const tv = await request(app).get(`${path}/tv?limit=0`).expect(200);
+    expect(tv.body).toEqual([{ ImdbId: 'tt1', TvdbId: 123, Title: 'Title 1', TmdbId: 55 }]);
+    const metadata = await request(app).get(`${path}?limit=0`).expect(200);
+    expect(metadata.body).toMatchObject({ limit: null, items: [{ imdbId: 'tt1' }] });
+  }
+});
+
 test('no upstream request for invalid IDs, options, or missing TV credentials', async () => {
   const upstream = spyFetch().mockImplementation(async () => new Response(''));
   for (const path of [

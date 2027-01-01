@@ -123,7 +123,7 @@ Public IMDb list → Validate all pages → Save snapshot → Sort → Filter TV
 ```
 
 1. Read the public list or watchlist in IMDb order. The default reader uses IMDb's undocumented web GraphQL API, following cursors for up to 40 pages. `IMDB_SOURCE=html` explicitly selects the HTML reader instead. It reads list-specific embedded data, scoped rows or a matching JSON-LD list. There is no automatic switching on errors.
-2. Verify completeness against the source total, then keep each IMDb ID's earliest position. A repeated page, changed total, broken cursor, challenge or incomplete response never replaces a good snapshot.
+2. Verify the source total and list revision across pages, then keep each IMDb ID's earliest position. If IMDb omits the revision on a multi-page list, imdbarr reads the list twice and checks that the IDs and positions match. A repeated page, inconsistent list, broken cursor, challenge or incomplete response never replaces a good snapshot.
 3. Sort and select the requested entries locally. `/tv` keeps series and miniseries, checks ambiguous types with TMDB, then resolves TVDB IDs. Confirmed missing matches are omitted. Temporary errors never return a partially resolved array.
 
 See [the source comparison](docs/research.md) for background on Watcharr, NZBGet and Sonarr.
@@ -215,7 +215,7 @@ GET /list/{listId}?fetchAll=false&page=3
 
 ### Result Slicing
 
-After selecting the sorted page or capped list and filtering for TV, use `offset` and `limit` independently. TVDB resolution can omit unmapped shows. Metadata `totalItems` counts selected entries before this slice. Invalid options return `400`.
+After selecting the sorted page or capped list and filtering for TV, use `offset` and `limit` independently. On the original list and watchlist endpoints (metadata and `/tv`), `limit=0` means no limit. TVDB resolution can omit unmapped shows. Metadata `totalItems` counts selected entries before this slice. Invalid options return `400`.
 
 | Parameter | Description                       |
 | --------- | --------------------------------- |
@@ -242,23 +242,11 @@ Requests are paced separately for IMDb and TMDB. A throttle or challenge pauses 
 
 ### Docker
 
-```dockerfile
-FROM oven/bun:1-alpine
-WORKDIR /app
-COPY package.json bun.lock* ./
-RUN bun install --frozen-lockfile --production
-COPY dist ./dist
-ENV NODE_ENV=production
-EXPOSE 3000
-CMD ["bun", "run", "dist/index.js"]
-```
-
-Build and run:
+From the repository root, build with the included [Dockerfile](Dockerfile). It compiles the TypeScript source inside the image. Run with the `.env` file from Quick Start:
 
 ```bash
-bun run build
 docker build -t imdbarr .
-docker run -d -p 3000:3000 -e TMDB_API_KEY -e CACHE_DIR=/data -v imdbarr-data:/data imdbarr
+docker run -d -p 3000:3000 --env-file .env -e CACHE_DIR=/data -v imdbarr-data:/data imdbarr
 ```
 
 ### Docker Compose
@@ -304,13 +292,10 @@ Then use:
 
 ### Testing Locally
 
-Use the included `check.ts` script to test IMDB parsing without starting the server:
+To test IMDb parsing without starting the server, replace `ls123456789` with your public list ID, watchlist user ID, or IMDb URL:
 
 ```bash
-# Test with your user ID
-bun scripts/check.ts "$IMDBARR_SOURCE_ID"
-
-# Or pass a public list or watchlist URL instead
+bun scripts/check.ts ls123456789
 ```
 
 The script uses the same reader and cache as the API. It reports cache age, type counts and series titles. For offline tests run `bun test`.

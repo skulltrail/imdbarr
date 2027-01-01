@@ -1,4 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import { load } from 'cheerio';
 import { checkProvider, pauseProvider, providerRecovered, ServiceError } from './cache.js';
 
 type Provider = 'imdb' | 'tmdb';
@@ -13,6 +14,23 @@ function retrySeconds(header: string | null) {
     ? Number(header)
     : Math.ceil((Date.parse(header) - Date.now()) / 1000);
   if (Number.isSafeInteger(seconds) && seconds > 0) return seconds;
+}
+
+function isChallenge(body: string) {
+  if (!body.trimStart().startsWith('<')) return false;
+  const $ = load(body.slice(0, 8000));
+  const captcha = $(
+    'form[action*="/validateCaptcha" i], #captcha, #captcha-container, #captchacharacters, #awswaf-captcha'
+  );
+  if (captcha.length) return true;
+  return $('script:not([type]), script[type$="javascript"], script[type="module"]')
+    .toArray()
+    .some((script) => {
+      const src = $(script).attr('src');
+      return src
+        ? /\.awswaf\.com\/.*\b(?:challenge|captcha)\.js\b/i.test(src)
+        : /\bAwsWafCaptcha\.renderCaptcha\s*\(/.test($(script).text());
+    });
 }
 
 export async function request(
@@ -45,11 +63,7 @@ export async function request(
       pauseProvider(provider, retry);
     }
     const body = await response.text();
-    if (
-      body.trimStart().startsWith('<') &&
-      /captcha|awswaf|verify (?:that )?you are human|robot check/i.test(body.slice(0, 8000))
-    )
-      pauseProvider(provider, retry);
+    if (isChallenge(body)) pauseProvider(provider, retry);
     if (response.status === 404 && provider === 'imdb')
       throw new ServiceError(404, 'List missing or private');
     if (response.status !== 200)

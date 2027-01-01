@@ -106,7 +106,9 @@ function listRoute(kind: 'metadata' | 'tv' | 'movies') {
         throw new ServiceError(503, 'TMDB API key not configured');
       const snapshot = await getList(id);
       const items = selectItems(snapshot.value, opts);
-      const { offset, limit } = opts;
+      const { offset } = opts;
+      const legacy = (userId || listId) && kind !== 'movies';
+      const limit = legacy && opts.limit === 0 ? undefined : opts.limit;
       res.set({
         'X-IMDb-Cache': snapshot.state,
         'X-IMDb-Age': String(snapshot.age),

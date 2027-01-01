@@ -56,9 +56,10 @@ async function collect(source: ListId, reader: string) {
   let next: string | undefined;
   let identity: string | undefined;
   let count = 0;
-  for (let number = 1; number <= 40; number++) {
+
+  async function readPage(number: number, cursor?: string) {
     const page =
-      reader === 'graphql' ? await graphqlPage(source, next) : await htmlPage(source, number);
+      reader === 'graphql' ? await graphqlPage(source, cursor) : await htmlPage(source, number);
     const current = JSON.stringify([page.id, page.revision, page.total]);
     if (identity && current !== identity) throw Error('List changed during refresh');
     identity = current;
@@ -73,6 +74,11 @@ async function collect(source: ListId, reader: string) {
       throw Error('Cannot verify HTML page boundaries');
     }
     const signature = JSON.stringify(page.items.map((item) => [item.imdbId, item.position]));
+    return { page, signature };
+  }
+
+  for (let number = 1; number <= 40; number++) {
+    const { page, signature } = await readPage(number, next);
     if (pages.has(signature)) throw Error('Repeated page');
     pages.add(signature);
     for (const item of page.items) {
@@ -82,7 +88,22 @@ async function collect(source: ListId, reader: string) {
       if (!items.has(item.imdbId)) items.set(item.imdbId, item);
     }
     if (count > page.total) throw Error('Too many entries');
-    if (count === page.total && !page.next) return [...items.values()];
+    if (count === page.total && !page.next) {
+      // Without a revision, require two matching passes before publishing. Compare
+      // raw positions and IDs because duplicate titles are valid list entries.
+      if (number > 1 && !page.revision?.trim()) {
+        let cursor: string | undefined;
+        let index = 0;
+        for (const expected of pages) {
+          const check = await readPage(++index, cursor);
+          if (check.signature !== expected) throw Error('List changed during refresh');
+          cursor = check.page.next;
+          const more = index < number;
+          if (reader === 'graphql' && !!cursor !== more) throw Error('Incomplete pagination');
+        }
+      }
+      return [...items.values()];
+    }
     if (reader === 'graphql') {
       next = page.next;
       if (count === page.total || !next || cursors.has(next)) throw Error('Incomplete pagination');
