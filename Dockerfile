@@ -15,6 +15,9 @@ RUN bun run build
 RUN rm -rf node_modules && bun install --frozen-lockfile --production
 
 ENV NODE_ENV=production
+RUN mkdir -p /data && chown bun:bun /data
+ENV CACHE_DIR=/data
+USER bun
 EXPOSE 3000
 
 CMD ["bun", "run", "dist/index.js"]

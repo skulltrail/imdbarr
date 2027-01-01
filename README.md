@@ -1,20 +1,21 @@
 # imdbarr
 
-A lightweight API that bridges the gap between IMDB watchlists and Sonarr. Converts your IMDB watchlist or any public IMDB list to the format that Sonarr's Custom List feature expects.
+A lightweight API that converts public IMDb watchlists and lists into Sonarr Custom Lists and Radarr Steven Lu lists.
 
 ## Features
 
 - 📺 **Sonarr Integration** - TV shows with TVDB IDs in Sonarr-compatible format
-- 🔄 **Real-time Sync** - Fetches directly from IMDB (no database required)
+- 🔄 **On-demand sync** - Refreshes expired public lists when requested
 - 🌐 **Multi-user Support** - Works with any public IMDB watchlist or list
-- 💾 **Smart Caching** - Caches TMDB lookups for 24 hours
+- 💾 **Persistent cache** - Shares complete snapshots across routes and restarts
+- **Sorting** - Keep IMDb list order or sort by date added, title, or release year
 - 🎯 **Direct Integration** - Returns exactly what Sonarr expects
 - 📊 **Complete Metadata** - Access full IMDB data via base endpoints
 - 📑 **Large List Support** - Automatically fetches all pages for lists with 250+ items
 
 ## Quick Start
 
-### 1. Get a TMDB API Key (Free)
+### 1. Get a TMDB API Key (Free, only needed for `/tv`)
 
 1. Create a free account at [TMDB](https://www.themoviedb.org/signup)
 2. Go to [API Settings](https://www.themoviedb.org/settings/api)
@@ -53,6 +54,7 @@ All endpoints follow a consistent pattern:
 
 - **Base endpoints** (`/watchlist/:userId`, `/list/:listId`) - Return complete IMDB metadata for all content types
 - **`/tv` filter** - Returns only TV shows in Sonarr-compatible format (TVDB IDs)
+- **`/movies` filter** - Returns movies and TV movies in Radarr's Steven Lu format (`imdb_id` and `title`)
 
 ### Watchlist Endpoints
 
@@ -70,16 +72,17 @@ All endpoints follow a consistent pattern:
 
 ### Admin Endpoints
 
-| Endpoint                  | Description                   |
-| ------------------------- | ----------------------------- |
-| `GET /`                   | API documentation             |
-| `GET /health`             | Health check with cache stats |
-| `POST /admin/cache/clear` | Clear cached TMDB lookups     |
+| Endpoint                  | Description                                                                 |
+| ------------------------- | --------------------------------------------------------------------------- |
+| `GET /`                   | API documentation                                                           |
+| `GET /health`             | Health check with cache stats                                               |
+| `POST /admin/cache/clear` | Clear list snapshots and TVDB mappings; upstream cooldowns remain in effect |
 
 ### User IDs and List IDs
 
-- **User ID** (watchlist): Starts with `ur` (e.g., `ur12345678`)
-- **List ID** (custom list): Starts with `ls` (e.g., `ls036390872`)
+- **Profile ID**: A `p.` handle from a watchlist URL. imdbarr resolves it to the user ID through IMDb GraphQL and caches that lookup for one day.
+- **User ID** (watchlist): Starts with `ur` followed by digits
+- **List ID** (custom list): Starts with `ls` followed by digits
 
 Find your User ID by going to your IMDB profile - it's in the URL.
 
@@ -88,6 +91,17 @@ Find your User ID by going to your IMDB profile - it's in the URL.
 - **Base Format** (`/watchlist/:userId`, `/list/:listId`): JSON object with metadata including `totalItems`, `offset`, `limit`, `items[]`
 - **Sonarr Format** (`/tv`): JSON array with `TvdbId`, `Title`, `TmdbId`, `ImdbId`
 
+## Using one source for Sonarr and Radarr
+
+Set `IMDBARR_SOURCE_ID` to the public watchlist or list ID on the server. This keeps the ID out of the import URLs. The feeds still contain your titles; keep them on a trusted network. Both routes return `503` until the source is configured.
+
+| Manager | Import list type | URL when sharing a Docker network |
+| ------- | ---------------- | --------------------------------- |
+| Sonarr  | Custom List      | `http://imdbarr:3000/feed/tv`     |
+| Radarr  | Steven Lu        | `http://imdbarr:3000/feed/movies` |
+
+In each manager, open **Settings → Import Lists**, add the specified type, enter the URL, choose a root folder and quality profile, then **Test** and **Save**. Radarr resolves movie IMDb IDs itself. For individual lists, append `/movies` or `/tv` to either base endpoint instead.
+
 ## Configuring Sonarr
 
 1. Open Sonarr → **Settings** → **Import Lists**
@@ -95,7 +109,7 @@ Find your User ID by going to your IMDB profile - it's in the URL.
 1. Choose **Custom List**
 1. Configure:
    - **Name**: IMDB Watchlist
-   - **URL**: `http://your-server:3000/watchlist/ur12345678/tv` (your user ID)
+   - **URL**: `http://your-server:3000/watchlist/{userId}/tv` (your user ID)
    - **Monitor**: Your preference
    - **Quality Profile**: Your preference
 1. Click **Save**
@@ -105,13 +119,14 @@ Sonarr will now automatically import TV shows from your IMDB watchlist!
 ## How It Works
 
 ```text
-IMDB Watchlist → Parse HTML → Filter TV Shows → TMDB API → TVDB IDs → Sonarr JSON
+Public IMDb list → Validate all pages → Save snapshot → Sort → Filter TV shows → TVDB IDs → Sonarr JSON
 ```
 
-1. **Fetch**: Scrapes your public IMDB watchlist page
-2. **Filter**: Identifies TV shows (series, miniseries)
-3. **Convert**: Uses TMDB's free API to convert IMDB IDs → TVDB IDs
-4. **Return**: Returns JSON in the exact format Sonarr expects
+1. Read the public list or watchlist in IMDb order. The default reader uses IMDb's undocumented web GraphQL API, following cursors for up to 40 pages. `IMDB_SOURCE=html` explicitly selects the HTML reader instead. It reads list-specific embedded data, scoped rows or a matching JSON-LD list. There is no automatic switching on errors.
+2. Verify the source total and list revision across pages, then keep each IMDb ID's earliest position. If IMDb omits the revision on a multi-page list, imdbarr reads the list twice and checks that the IDs and positions match. A repeated page, inconsistent list, broken cursor, challenge or incomplete response never replaces a good snapshot.
+3. Sort and select the requested entries locally. `/tv` keeps series and miniseries, checks ambiguous types with TMDB, then resolves TVDB IDs. Confirmed missing matches are omitted. Temporary errors never return a partially resolved array.
+
+See [the source comparison](docs/research.md) for background on Watcharr, NZBGet and Sonarr.
 
 ### Output Format Examples
 
@@ -119,19 +134,19 @@ IMDB Watchlist → Parse HTML → Filter TV Shows → TMDB API → TVDB IDs → 
 
 ```json
 {
-  "userId": "ur12345678",
+  "userId": "{userId}",
   "totalItems": 42,
   "offset": 0,
   "limit": null,
   "items": [
     {
-      "imdbId": "tt0137523",
+      "imdbId": "{titleId}",
       "title": "Fight Club",
       "type": "movie",
       "year": 1999
     },
     {
-      "imdbId": "tt14452776",
+      "imdbId": "{titleId}",
       "title": "The Bear",
       "type": "tvSeries",
       "year": 2022
@@ -148,50 +163,59 @@ IMDB Watchlist → Parse HTML → Filter TV Shows → TMDB API → TVDB IDs → 
     "TvdbId": 121361,
     "Title": "The Bear",
     "TmdbId": 194764,
-    "ImdbId": "tt14452776"
+    "ImdbId": "{titleId}"
   }
 ]
 ```
 
 ## Environment Variables
 
-| Variable       | Required | Default                 | Description       |
-| -------------- | -------- | ----------------------- | ----------------- |
-| `TMDB_API_KEY` | Yes      | -                       | Your TMDB API key |
-| `PORT`         | No       | `3000`                  | Server port       |
-| `BASE_URL`     | No       | `http://localhost:3000` | Base URL for docs |
+| Variable               | Required   | Default                 | Description                                                                       |
+| ---------------------- | ---------- | ----------------------- | --------------------------------------------------------------------------------- |
+| `TMDB_API_KEY`         | `/tv` only | -                       | Your TMDB API key                                                                 |
+| `IMDB_SOURCE`          | No         | `graphql`               | `graphql` or `html`                                                               |
+| `IMDB_TTL_SECONDS`     | No         | `1800`                  | Refresh on the first request after this age                                       |
+| `IMDB_MAX_AGE_SECONDS` | No         | `86400`                 | Maximum age from last success, including stale use                                |
+| `CACHE_DIR`            | No         | `.cache/imdbarr`        | Writable storage for one server process; Compose mounts a named volume at `/data` |
+| `PORT`                 | No         | `3000`                  | Server port                                                                       |
+| `BASE_URL`             | No         | `http://localhost:3000` | Base URL for docs                                                                 |
 
 ## Query Parameters
 
-### Pagination for Large Lists
+### Sorting and paging
 
-IMDB displays lists in pages of 250 items. By default, the API fetches **all pages** and merges the results. You can control this behavior:
+All list routes use the same complete, deduplicated snapshot. A cold request fetches all source pages even for a small slice. Changing the sort, page, or result limit reuses the snapshot. Ties retain ascending list position, then IMDb ID. Missing years and dates sort last in either direction; the HTML reader may lack dates.
 
-| Parameter  | Default | Description                                                        |
-| ---------- | ------- | ------------------------------------------------------------------ |
-| `fetchAll` | `true`  | Fetch all pages and merge results. Set to `false` for single page. |
-| `maxItems` | -       | Maximum total items to fetch (works when `fetchAll=true`)          |
-| `page`     | -       | Fetch specific page (1-indexed, only when `fetchAll=false`)        |
+| Parameter  | Default    | Description                                                          |
+| ---------- | ---------- | -------------------------------------------------------------------- |
+| `sort`     | `position` | `position` (IMDb list order), `added`, `title` or `year`             |
+| `order`    | `asc`      | `asc` or `desc`                                                      |
+| `fetchAll` | `true`     | Set to `false` to select one logical page of 250 entries             |
+| `maxItems` | -          | Cap sorted entries **before** TV filtering; requires `fetchAll=true` |
+| `page`     | `1`        | 1-based logical page of sorted entries; requires `fetchAll=false`    |
 
 **Examples:**
 
 ```bash
 # Fetch entire list - all pages merged (default)
-GET /list/ls123456789
+GET /list/{listId}
 
-# Limit to first 500 items
-GET /list/ls123456789?maxItems=500
+# Select the first 500 items
+GET /list/{listId}?maxItems=500
+
+# 20 most recently added series; use limit, not maxItems, to filter first
+GET /watchlist/{userId}/tv?sort=added&order=desc&limit=20
 
 # Get only the first page (250 items max)
-GET /list/ls123456789?fetchAll=false
+GET /list/{listId}?fetchAll=false
 
 # Get page 3 specifically
-GET /list/ls123456789?fetchAll=false&page=3
+GET /list/{listId}?fetchAll=false&page=3
 ```
 
 ### Result Slicing
 
-After fetching, you can slice the final result set:
+After selecting the sorted page or capped list and filtering for TV, use `offset` and `limit` independently. On the original list and watchlist endpoints (metadata and `/tv`), `limit=0` means no limit. TVDB resolution can omit unmapped shows. Metadata `totalItems` counts selected entries before this slice. Invalid options return `400`.
 
 | Parameter | Description                       |
 | --------- | --------------------------------- |
@@ -202,33 +226,27 @@ After fetching, you can slice the final result set:
 
 ```bash
 # Get items 51-100 from the full list
-GET /watchlist/ur12345678?limit=50&offset=50
+GET /watchlist/{userId}?limit=50&offset=50
 
-# Combine with maxItems: fetch up to 1000, return items 101-200
-GET /list/ls123456789?maxItems=1000&limit=100&offset=100
+# Combine with maxItems: select up to 1000, return items 101-200
+GET /list/{listId}?maxItems=1000&limit=100&offset=100
 ```
+
+## Refreshes and outages
+
+Concurrent requests share a refresh. `X-IMDb-Cache` is `miss` (new snapshot), `hit` (fresh), or `stale` (refresh unavailable). `X-IMDb-Age` is seconds since the last successful fetch. The defaults allow 30 minutes of freshness and 24 hours total age. TVDB mappings are fresh for 24 hours and usable for up to seven days during an outage; `/tv` sets `X-TMDB-Stale: true` when using stale mappings.
+
+Requests are paced separately for IMDb and TMDB. A throttle or challenge pauses requests to that provider across lists, including after restart. imdbarr respects `Retry-After` and otherwise backs off with jitter from one minute to one hour. A later client request retries after the cooldown. If no safe copy exists, clients get `503` with `Retry-After`. A confirmed missing or private list returns `404` and invalidates the snapshot. A verified empty list is a successful response.
 
 ## Deployment
 
 ### Docker
 
-```dockerfile
-FROM oven/bun:1-alpine
-WORKDIR /app
-COPY package.json bun.lock* ./
-RUN bun install --frozen-lockfile --production
-COPY dist ./dist
-ENV NODE_ENV=production
-EXPOSE 3000
-CMD ["bun", "run", "dist/index.js"]
-```
-
-Build and run:
+From the repository root, build with the included [Dockerfile](Dockerfile). It compiles the TypeScript source inside the image. Run with the `.env` file from Quick Start:
 
 ```bash
-bun run build
 docker build -t imdbarr .
-docker run -d -p 3000:3000 -e TMDB_API_KEY=your_key imdbarr
+docker run -d -p 3000:3000 --env-file .env -e CACHE_DIR=/data -v imdbarr-data:/data imdbarr
 ```
 
 ### Docker Compose
@@ -261,43 +279,26 @@ location /imdb/ {
 
 Then use:
 
-- Sonarr: `https://yourserver.com/imdb/watchlist/ur12345678/tv`
+- Sonarr: `https://yourserver.com/imdb/watchlist/{userId}/tv`
 
 ## Requirements
 
 - **Public Watchlist**: Your IMDB watchlist must be set to PUBLIC
   - Go to IMDB → Account Settings → Privacy → Watchlist → Public
-- **TMDB API Key**: Free, no credit card required
+- **TMDB API Key**: Required for `/tv` only
 - **Bun Runtime**: This project uses [Bun](https://bun.sh) instead of npm/Node.js for faster installs, builds, and runtime performance. Bun is a drop-in replacement that's significantly faster while maintaining full npm compatibility
 
 ## Troubleshooting
 
 ### Testing Locally
 
-Use the included `check.ts` script to test IMDB parsing without starting the server:
+To test IMDb parsing without starting the server, replace `ls123456789` with your public list ID, watchlist user ID, or IMDb URL:
 
 ```bash
-# Test with your user ID
-bunx tsx scripts/check.ts ur12345678
-
-# Or use the default test user
-bunx tsx scripts/check.ts
+bun scripts/check.ts ls123456789
 ```
 
-This script will:
-
-- Fetch your watchlist HTML (or use cached version from `/tmp/`)
-- Parse all items and show type detection
-- Display counts for TV shows, movies, and other content types
-- List all parsed titles by category
-
-**Tip**: If you get 503 errors, manually save the HTML first:
-
-```bash
-curl -H "User-Agent: Mozilla/5.0" \
-  "https://www.imdb.com/user/ur12345678/watchlist?view=detail" \
-  > /tmp/watchlist_ur12345678.html
-```
+The script uses the same reader and cache as the API. It reports cache age, type counts and series titles. For offline tests run `bun test`.
 
 ### "TMDB API key not configured"
 
