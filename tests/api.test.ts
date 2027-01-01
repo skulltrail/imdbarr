@@ -206,6 +206,27 @@ test('a list-level permission message overrides a generic error code', async () 
   await request(app).get('/list/ls123').expect(404);
 });
 
+for (const failure of ['endpoint 404', 'missing title type']) {
+  test(`a GraphQL ${failure} preserves the last complete Radarr feed`, async () => {
+    let now = Date.now();
+    spyOn(Date, 'now').mockImplementation(() => now);
+    const movie = edge(1, 1, 'movie');
+    spyFetch()
+      .mockResolvedValueOnce(Response.json(page([movie])))
+      .mockResolvedValueOnce(
+        failure === 'endpoint 404'
+          ? new Response('Not found', { status: 404 })
+          : Response.json(page([{ ...movie, title: { ...movie.title, titleType: null } }]))
+      );
+    const original = await request(app).get('/list/ls123/movies').expect(200);
+    expect(original.body).toEqual([{ imdb_id: 'tt1', title: 'Title 1' }]);
+    now += 1800_000;
+    const result = await request(app).get('/list/ls123/movies').expect(200);
+    expect(result.headers['x-imdb-cache']).toBe('stale');
+    expect(result.body).toEqual(original.body);
+  });
+}
+
 test('a nested GraphQL field error preserves the complete list', async () => {
   let now = Date.now();
   spyOn(Date, 'now').mockImplementation(() => now);

@@ -76,6 +76,14 @@ test('uses list edges and cursor pagination; counts raw entries before deduplica
   expect(seen).toHaveLength(2);
 });
 
+test('a stable revision cannot prove continuity of overlapping unpositioned GraphQL pages', async () => {
+  const unpositioned = (id: number) => ({ title: edge(id).title });
+  spyFetch()
+    .mockResolvedValueOnce(Response.json(page([1, 2].map(unpositioned), 4, 'next')))
+    .mockResolvedValueOnce(Response.json(page([2, 3].map(unpositioned), 4)));
+  await expect(fetchIMDBList('ls123')).rejects.toMatchObject({ status: 503 });
+});
+
 test('predefined watchlist accepts explicit zero; absent content is not zero', async () => {
   spyFetch().mockImplementation(async (_, init) => {
     const { query, variables } = JSON.parse(String(init?.body));

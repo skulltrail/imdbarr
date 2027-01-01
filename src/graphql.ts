@@ -65,21 +65,22 @@ interface ListNode {
   };
 }
 
-export function parseConnection(list: ListNode, source?: ListId, requireCursor = false): ListPage {
+export function parseConnection(list: ListNode, source?: ListId, graphql = false): ListPage {
   const { edges, total, pageInfo } = list.titleListItemSearch;
-  if (source?.type === 'list' && (list.id || requireCursor) && list.id !== source.id)
+  if (source?.type === 'list' && (list.id || graphql) && list.id !== source.id)
     throw Error('Wrong list');
   if (source?.type === 'user' && list.author?.userId && list.author.userId !== source.id)
     throw Error('Wrong owner');
   if (!Array.isArray(edges) || !Number.isSafeInteger(total) || total < 0)
     throw Error('Malformed list');
   if (
-    requireCursor &&
+    graphql &&
     (typeof pageInfo?.hasNextPage !== 'boolean' ||
       (pageInfo.hasNextPage && (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor)))
   )
     throw Error('Broken pagination');
   const items = edges.map(({ node, title }) => {
+    if (graphql && !title.titleType?.id?.trim()) throw Error('Missing title type');
     const year = title.releaseYear?.year;
     return {
       imdbId: title.id,

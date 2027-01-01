@@ -75,6 +75,15 @@ test('unknowns checked before offset; confirmed missing results omitted, episode
   expect(upstream).toHaveBeenCalledTimes(3);
 });
 
+for (const mismatch of [{ id: 43 }, { imdb_id: 'tt2' }]) {
+  test(`rejects a TVDB mapping for a different ${Object.keys(mismatch)[0]}`, async () => {
+    spyFetch()
+      .mockResolvedValueOnce(Response.json({ tv_results: [{ id: 42, name: 'One' }] }))
+      .mockResolvedValueOnce(Response.json({ id: 42, imdb_id: 'tt1', tvdb_id: 99, ...mismatch }));
+    await expect(tv.sonarrView([show], 0)).rejects.toMatchObject({ status: 503 });
+  });
+}
+
 test('missing external ID is distinct from malformed data', async () => {
   spyFetch().mockImplementation(async (url) =>
     String(url).includes('tt2')

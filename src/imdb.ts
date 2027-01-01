@@ -67,11 +67,10 @@ async function collect(source: ListId, reader: string) {
     if (!Number.isSafeInteger(page.total) || page.total < 0 || (page.total && !page.items.length))
       throw Error('Missing list data');
     if (
-      reader === 'html' &&
       (number > 1 || page.total > page.items.length) &&
       page.items.some((item) => item.position === undefined)
     ) {
-      throw Error('Cannot verify HTML page boundaries');
+      throw Error('Cannot verify page boundaries');
     }
     const signature = JSON.stringify(page.items.map((item) => [item.imdbId, item.position]));
     return { page, signature };

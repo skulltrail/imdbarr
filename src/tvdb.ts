@@ -31,6 +31,8 @@ async function lookup(imdbId: string): Promise<Mapping | null> {
   const external: TMDBExternalIds = JSON.parse(
     await request('tmdb', `${api}/tv/${show.id}/external_ids?api_key=${key}`)
   );
+  if (external.id != null && external.id !== show.id) throw Error('Mismatched TMDB ID');
+  if (external.imdb_id != null && external.imdb_id !== imdbId) throw Error('Mismatched IMDb ID');
   if (external.tvdb_id !== null && !validId(external.tvdb_id)) throw Error('Invalid TVDB ID');
   return { tvdbId: external.tvdb_id, tmdbId: show.id, title: show.name || '' };
 }

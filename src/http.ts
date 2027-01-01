@@ -64,7 +64,8 @@ export async function request(
     }
     const body = await response.text();
     if (isChallenge(body)) pauseProvider(provider, retry);
-    if (response.status === 404 && provider === 'imdb')
+    // Only HTML GETs address a specific list. The GraphQL endpoint is shared.
+    if (response.status === 404 && provider === 'imdb' && (init?.method ?? 'GET') === 'GET')
       throw new ServiceError(404, 'List missing or private');
     if (response.status !== 200)
       throw new ServiceError(503, `${provider} returned HTTP ${response.status}`, retry);
