@@ -1,6 +1,6 @@
 {
   "name": "imdbarr",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Public IMDb lists and watchlists for Sonarr and Radarr",
   "packageManager": "bun@1.x",
   "main": "dist/index.js",

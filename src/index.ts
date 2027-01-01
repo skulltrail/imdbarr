@@ -29,7 +29,7 @@ app.get('/', (_req, res) => {
   }
   res.json({
     name: 'IMDB API for Sonarr',
-    version: '0.7.1',
+    version: '0.8.0',
     description: 'Convert public IMDb lists to Sonarr and Radarr import lists',
     endpoints: {
       watchlist: endpoint('watchlist/{userId}'),
